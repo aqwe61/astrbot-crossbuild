@@ -1,13 +1,18 @@
-//! SQ8-quantized vector index with parallel brute-force L2 search.
+//! Exact float32 flat vector index with parallel L2 search.
 //!
-//! Design decision (2026-12-04): we deliberately use SQ8 quantization plus
-//! rayon-parallel brute-force search instead of HNSW. Rationale:
-//!   * Pure Rust, no C++ toolchain -> builds on resource-constrained FreeBSD.
-//!   * SQ8 cuts vector memory by 4x (float32 -> uint8 per dimension).
-//!   * At <=100k chunks, parallel L2 scan is fast enough (<10ms on 5 cores).
-//!   * No extra graph structure memory (HNSW needs M*N links).
-//! A HNSW backend can be added later behind the same `VectorIndex` trait
-//! without touching callers.
+//! This module replaces the FAISS `IndexIDMap(IndexFlatL2)` used by AstrBot's
+//! `EmbeddingStorage`. Requirements from the project owner:
+//!
+//!   * Retrieval results must be identical to FAISS (same ids, same order,
+//!     similarity scores equal within float32 rounding).
+//!   * No precision loss is acceptable, so no quantization is used here.
+//!     Vectors are stored verbatim as `f32`, exactly like IndexFlatL2.
+//!
+//! Memory saved versus FAISS comes from dropping the C++ library, its SWIG
+//! bindings and the `IndexIDMap` bookkeeping, not from lossy compression.
+//!
+//! `search` returns squared L2 distances, matching FAISS `IndexFlatL2` output
+//! (AstrBot converts them with `1 - distance / 2`).
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -26,28 +31,25 @@ pub enum VectorError {
     Codec(#[from] bincode::Error),
 }
 
-/// Result of a nearest-neighbour query, mirroring FAISS `search()` output.
+/// One nearest-neighbour hit, mirroring FAISS `search()` output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchResult {
-    /// L2 squared distance (smaller is closer), matching FAISS IndexFlatL2.
+    /// Squared L2 distance (smaller is closer), matching FAISS IndexFlatL2.
     pub distance: f32,
-    /// Original external id supplied at insert time.
+    /// External id supplied at insert time.
     pub id: i64,
 }
 
-/// SQ8-quantized flat vector index.
+/// Exact float32 flat index.
 ///
-/// Memory layout per vector: `dim` bytes (quantized) instead of `dim * 4`.
-/// Each dimension keeps global min/max for dequantization.
+/// Layout: `vectors` is a flat row-major buffer of `len * dimension` f32 values,
+/// `ids` is parallel to it. This is the same data FAISS keeps, minus the
+/// C++ object overhead and the separate id map allocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorIndex {
     dimension: usize,
-    /// Flattened quantized vectors: `len * dimension` bytes.
-    codes: Vec<u8>,
-    /// External ids parallel to vectors.
+    vectors: Vec<f32>,
     ids: Vec<i64>,
-    /// Per-dimension float ranges for dequantization.
-    ranges: Vec<(f32, f32)>,
 }
 
 impl VectorIndex {
@@ -61,9 +63,8 @@ impl VectorIndex {
         }
         Ok(Self {
             dimension,
-            codes: Vec::new(),
+            vectors: Vec::new(),
             ids: Vec::new(),
-            ranges: vec![(0.0, 1.0); dimension],
         })
     }
 
@@ -79,11 +80,9 @@ impl VectorIndex {
         self.ids.is_empty()
     }
 
-    /// Add a batch of float vectors and their external ids.
-    ///
-    /// `vectors` is a flat slice of `n * dimension` f32 values.
+    /// Append a batch of vectors. `vectors` is flat row-major `n * dimension`.
     pub fn add(&mut self, vectors: &[f32], ids: &[i64]) -> Result<(), VectorError> {
-        if vectors.len() % self.dimension != 0 {
+        if self.dimension == 0 || vectors.len() % self.dimension != 0 {
             return Err(VectorError::DimensionMismatch {
                 expected: self.dimension,
                 got: vectors.len(),
@@ -99,57 +98,28 @@ impl VectorIndex {
         if n == 0 {
             return Ok(());
         }
-
-        // First batch defines per-dimension ranges; later batches clamp into
-        // them to keep quantization stable (avoids re-quantizing all vectors).
-        if self.ids.is_empty() {
-            for d in 0..self.dimension {
-                let mut min = f32::INFINITY;
-                let mut max = f32::NEG_INFINITY;
-                for i in 0..n {
-                    let v = vectors[i * self.dimension + d];
-                    if v < min {
-                        min = v;
-                    }
-                    if v > max {
-                        max = v;
-                    }
-                }
-                // Guard against degenerate range (all equal values).
-                if (max - min).abs() < f32::EPSILON {
-                    max = min + 1.0;
-                }
-                self.ranges[d] = (min, max);
-            }
-        }
-
-        for i in 0..n {
-            let base = i * self.dimension;
-            for d in 0..self.dimension {
-                let (min, max) = self.ranges[d];
-                let v = vectors[base + d].clamp(min, max);
-                let q = ((v - min) / (max - min) * 255.0).round() as u8;
-                self.codes.push(q);
-            }
-            self.ids.push(ids[i]);
-        }
+        self.vectors.extend_from_slice(vectors);
+        self.ids.extend_from_slice(ids);
         Ok(())
     }
 
-    /// Dequantize one vector into an owned `Vec<f32>`.
-    fn dequantize(&self, index: usize) -> Vec<f32> {
+    /// Squared L2 distance between the query and vector at `index`.
+    #[inline]
+    fn distance_at(&self, index: usize, query: &[f32]) -> f32 {
         let base = index * self.dimension;
-        (0..self.dimension)
-            .map(|d| {
-                let (min, max) = self.ranges[d];
-                min + (self.codes[base + d] as f32 / 255.0) * (max - min)
-            })
-            .collect()
+        let row = &self.vectors[base..base + self.dimension];
+        let mut sum = 0.0f32;
+        for (a, b) in row.iter().zip(query.iter()) {
+            let diff = a - b;
+            sum += diff * diff;
+        }
+        sum
     }
 
-    /// Query the `k` nearest vectors by squared L2 distance.
+    /// Search the `k` nearest neighbours by squared L2 distance.
     ///
-    /// Runs in parallel via rayon. Returns results sorted ascending by distance.
+    /// Results are sorted ascending by distance, exactly like FAISS. Ties keep
+    /// insertion order because the sort is stable and distances compare equal.
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<SearchResult>, VectorError> {
         if query.len() != self.dimension {
             return Err(VectorError::DimensionMismatch {
@@ -161,30 +131,11 @@ impl VectorIndex {
             return Ok(Vec::new());
         }
 
-        let dim = self.dimension;
-        // Dequantize query into the same scale for fair comparison.
-        let q: Vec<f32> = query
-            .iter()
-            .enumerate()
-            .map(|(d, &v)| {
-                let (min, max) = self.ranges[d];
-                v.clamp(min, max)
-            })
-            .collect();
-
         let mut scored: Vec<SearchResult> = (0..self.ids.len())
             .into_par_iter()
-            .map(|i| {
-                let vec = self.dequantize(i);
-                let mut sum = 0.0f32;
-                for d in 0..dim {
-                    let diff = vec[d] - q[d];
-                    sum += diff * diff;
-                }
-                SearchResult {
-                    distance: sum,
-                    id: self.ids[i],
-                }
+            .map(|i| SearchResult {
+                distance: self.distance_at(i, query),
+                id: self.ids[i],
             })
             .collect();
 
@@ -197,44 +148,45 @@ impl VectorIndex {
         Ok(scored)
     }
 
-    /// Delete vectors by external id. Rebuilds storage (rare operation).
+    /// Remove vectors by external id. Rebuilds the buffer (rare operation).
     pub fn delete(&mut self, ids: &[i64]) -> Result<(), VectorError> {
         let remove: std::collections::HashSet<i64> = ids.iter().copied().collect();
-        let mut new_codes = Vec::with_capacity(self.codes.len());
+        let dim = self.dimension;
+        let mut new_vectors = Vec::with_capacity(self.vectors.len());
         let mut new_ids = Vec::with_capacity(self.ids.len());
         for i in 0..self.ids.len() {
             if !remove.contains(&self.ids[i]) {
-                new_codes.extend_from_slice(
-                    &self.codes[i * self.dimension..(i + 1) * self.dimension],
-                );
+                new_vectors.extend_from_slice(&self.vectors[i * dim..(i + 1) * dim]);
                 new_ids.push(self.ids[i]);
             }
         }
-        self.codes = new_codes;
+        self.vectors = new_vectors;
         self.ids = new_ids;
         Ok(())
     }
 
-    /// Persist to disk with bincode.
+    /// Persist with bincode.
     pub fn save(&self, path: &Path) -> Result<(), VectorError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let bytes = bincode::serialize(self)?;
         std::fs::write(path, bytes)?;
         Ok(())
     }
 
-    /// Load from disk.
+    /// Load a previously saved index.
     pub fn load(path: &Path) -> Result<Self, VectorError> {
         let bytes = std::fs::read(path)?;
         let index: Self = bincode::deserialize(&bytes)?;
         Ok(index)
     }
 
-    /// Approximate resident memory of vector data in bytes.
+    /// Resident bytes of the vector/id payload.
     pub fn memory_bytes(&self) -> usize {
-        self.codes.len() + self.ids.len() * 8 + self.ranges.len() * 8
+        self.vectors.len() * std::mem::size_of::<f32>() + self.ids.len() * std::mem::size_of::<i64>()
     }
 }
 
@@ -243,44 +195,98 @@ mod tests {
     use super::*;
 
     #[test]
-    fn add_and_search() {
+    fn add_and_search_order() {
         let mut idx = VectorIndex::new(3).unwrap();
         idx.add(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &[10, 20]).unwrap();
         assert_eq!(idx.len(), 2);
         let res = idx.search(&[1.0, 0.0, 0.0], 2).unwrap();
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].id, 10);
-        assert!(res[0].distance < res[1].distance);
+        assert_eq!(res[0].distance, 0.0);
+        assert!(res[1].distance > 0.0);
     }
 
     #[test]
-    fn dimension_mismatch() {
+    fn distances_match_manual_l2() {
+        let mut idx = VectorIndex::new(2).unwrap();
+        idx.add(&[0.0, 0.0, 3.0, 4.0], &[1, 2]).unwrap();
+        let res = idx.search(&[0.0, 0.0], 2).unwrap();
+        assert_eq!(res[0].id, 1);
+        assert_eq!(res[0].distance, 0.0);
+        // 3^2 + 4^2 = 25
+        assert!((res[1].distance - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dimension_mismatch_rejected() {
         let mut idx = VectorIndex::new(3).unwrap();
         assert!(idx.add(&[1.0, 2.0], &[1]).is_err());
         assert!(idx.search(&[1.0], 1).is_err());
     }
 
     #[test]
-    fn delete_and_save_load() {
+    fn delete_and_roundtrip() {
         let mut idx = VectorIndex::new(2).unwrap();
         idx.add(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[1, 2, 3]).unwrap();
         idx.delete(&[2]).unwrap();
         assert_eq!(idx.len(), 2);
-        let dir = std::env::temp_dir();
-        let path = dir.join("astrbot_sq8_test.bin");
+
+        let path = std::env::temp_dir().join(format!(
+            "astrbot_vec_test_{}_{}.bin",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t")
+        ));
         idx.save(&path).unwrap();
         let loaded = VectorIndex::load(&path).unwrap();
         assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.dimension(), 2);
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
-    fn memory_reduced() {
-        let mut idx = VectorIndex::new(128).unwrap();
-        let v: Vec<f32> = (0..128 * 1000).map(|i| i as f32 * 0.001).collect();
-        let ids: Vec<i64> = (0..1000).collect();
+    fn memory_is_exact_float32() {
+        let dim = 128usize;
+        let n = 1000usize;
+        let mut idx = VectorIndex::new(dim).unwrap();
+        let v: Vec<f32> = (0..dim * n).map(|i| i as f32 * 0.001).collect();
+        let ids: Vec<i64> = (0..n as i64).collect();
         idx.add(&v, &ids).unwrap();
-        // Raw f32 would be 128*1000*4 = 512000 bytes; SQ8 <= 128000 + overhead.
-        assert!(idx.memory_bytes() < 200_000);
+        // Payload must be exactly n*dim*4 + n*8 bytes (no compression).
+        assert_eq!(idx.memory_bytes(), n * dim * 4 + n * 8);
+    }
+
+    #[test]
+    fn topk_matches_bruteforce() {
+        let dim = 16usize;
+        let n = 200usize;
+        let mut idx = VectorIndex::new(dim).unwrap();
+        let mut flat = Vec::with_capacity(dim * n);
+        for i in 0..n {
+            for d in 0..dim {
+                flat.push(((i * 31 + d * 17) % 97) as f32 / 97.0);
+            }
+        }
+        let ids: Vec<i64> = (0..n as i64).collect();
+        idx.add(&flat, &ids).unwrap();
+
+        let query: Vec<f32> = (0..dim).map(|d| (d as f32) / 16.0).collect();
+        let got = idx.search(&query, 5).unwrap();
+
+        let mut expected: Vec<(f32, i64)> = (0..n)
+            .map(|i| {
+                let mut sum = 0.0f32;
+                for d in 0..dim {
+                    let diff = flat[i * dim + d] - query[d];
+                    sum += diff * diff;
+                }
+                (sum, i as i64)
+            })
+            .collect();
+        expected.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+
+        for (got_item, exp_item) in got.iter().zip(expected.iter()) {
+            assert_eq!(got_item.id, exp_item.1);
+            assert!((got_item.distance - exp_item.0).abs() < 1e-5);
+        }
     }
 }
