@@ -1,0 +1,51 @@
+name: Cross-build FreeBSD amd64 wheel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-freebsd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (latest stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-freebsd
+
+      - name: Install Zig (for cross-linking + sysroot)
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.15.1
+
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked
+
+      - name: Build astrbot_rs cdylib for FreeBSD amd64
+        env:
+          PYO3_NO_PYTHON: "1"          # abi3: no host Python headers needed
+        run: |
+          cargo zigbuild -p astrbot-py \
+            --target x86_64-unknown-freebsd \
+            --release
+
+      - name: Verify artifact
+        run: |
+          file target/x86_64-unknown-freebsd/release/libastrbot_rs.so
+          ls -lh target/x86_64-unknown-freebsd/release/libastrbot_rs.so
+
+      - name: Rename to Python importable module
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-freebsd/release/libastrbot_rs.so \
+             dist/astrbot_rs.abi3.so
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astrbot_rs-freebsd-amd64
+          path: dist/astrbot_rs.abi3.so
+          retention-days: 90
