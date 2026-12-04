@@ -44,11 +44,13 @@ impl Bm25Index {
         // chunk_id: stored verbatim (STRING-like, not tokenized)
         let chunk_id_field = schema_builder.add_text_field(
             "chunk_id",
-            TextOptions::default().set_indexing_options(
-                TextFieldIndexing::default()
-                    .set_tokenizer("raw")
-                    .set_index_option(IndexRecordOption::Basic),
-            ),
+            TextOptions::default()
+                .set_stored()
+                .set_indexing_options(
+                    TextFieldIndexing::default()
+                        .set_tokenizer("raw")
+                        .set_index_option(IndexRecordOption::Basic),
+                ),
         );
         // text: tokenized, already-space-separated terms from Python.
         let text_field = schema_builder.add_text_field("text", TEXT | STORED);
@@ -141,6 +143,8 @@ mod tests {
         assert_eq!(idx.doc_count().unwrap(), 2);
         let hits = idx.search("你好", 5).unwrap();
         assert!(!hits.is_empty());
+        // chunk_id must round-trip through the stored field.
+        assert_eq!(hits[0].chunk_id, "c1");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
