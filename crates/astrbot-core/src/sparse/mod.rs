@@ -54,7 +54,10 @@ impl Bm25Index {
         let text_field = schema_builder.add_text_field("text", TEXT | STORED);
         let schema = schema_builder.build();
 
-        let index = if path.exists() {
+        // A directory can exist but be empty (e.g. tempfile.mkdtemp). Only
+        // reopen when meta.json is present; otherwise create a fresh index.
+        let is_existing_index = path.join("meta.json").is_file();
+        let index = if is_existing_index {
             Index::open_in_dir(path)?
         } else {
             std::fs::create_dir_all(path)?;
