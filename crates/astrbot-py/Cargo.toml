@@ -1,0 +1,14 @@
+[package]
+name = "astrbot-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PyO3 bindings exposing astrbot-core to AstrBot Python runtime"
+
+[lib]
+name = "astrbot_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+astrbot-core.workspace = true
+pyo3.workspace = true
