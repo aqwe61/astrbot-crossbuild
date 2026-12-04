@@ -1,0 +1,15 @@
+[package]
+name = "astrbot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust core: SQ8 quantized vector index, BM25 disk index, image ops"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+bincode.workspace = true
+ndarray.workspace = true
+rayon.workspace = true
+tantivy.workspace = true
+image.workspace = true
