@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
-use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions, STORED, TEXT};
+use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, TEXT};
 use tantivy::{doc, Index, ReloadPolicy};
 use thiserror::Error;
 
@@ -113,7 +113,7 @@ impl Bm25Index {
     /// Number of indexed documents.
     pub fn doc_count(&self) -> Result<usize, SparseError> {
         let reader = self.index.reader_builder().try_into()?;
-        Ok(reader.searcher().num_docs())
+        Ok(reader.searcher().num_docs() as usize)
     }
 
     /// Expose schema field IDs for advanced callers (unused by PyO3 layer).
