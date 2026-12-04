@@ -76,7 +76,7 @@ fn encode(img: DynamicImage, out_format: &str) -> Result<Vec<u8>, ImageError> {
                 img.as_bytes(),
                 img.width(),
                 img.height(),
-                img.color(),
+                img.color().into(),
             )?;
         }
         other => return Err(ImageError::Format(other.to_string())),
