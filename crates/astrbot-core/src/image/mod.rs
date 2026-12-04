@@ -94,7 +94,7 @@ mod tests {
         }));
         let mut buf = Vec::new();
         PngEncoder::new(Cursor::new(&mut buf))
-            .write_image(img.as_bytes(), 40, 30, img.color())
+            .write_image(img.as_bytes(), 40, 30, img.color().into())
             .unwrap();
         buf
     }
@@ -110,6 +110,6 @@ mod tests {
     fn convert_gray() {
         let out = convert(&sample_png(), "l", "png").unwrap();
         let decoded = image::load_from_memory(&out).unwrap();
-        assert!(decoded.color() == image::ExtendedColorType::L8);
+        assert!(decoded.color() == image::ColorType::L8);
     }
 }
